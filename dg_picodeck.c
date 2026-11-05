@@ -202,9 +202,31 @@ void DG_DrawFrame() {
     }
 }
 
+// Typed characters wait here for Doom. getChar() gives one character per
+// keyboard poll and the next poll replaces it, but Doom reads input only when
+// it builds a tic and can poll many times before that (TryRunTics's wait loop,
+// through DG_SleepMs). So every poll goes through poll_input().
+#define CHAR_QUEUE_LEN 8
+static char s_char_queue[CHAR_QUEUE_LEN];
+static int s_char_head, s_char_count;
+
+static void poll_input(void) {
+    s_api->sys->poll();
+    // Exactly one read a poll: the device keeps a typed character until the
+    // next poll, while the simulator's, and any injected one, go at the first
+    // read. Printable only: Enter's '\n' and Backspace's '\b' come from keys
+    // the maps already report, and as a second key press they would answer
+    // the "press a key" message the first one raised.
+    char c = s_api->input->getChar();
+    if (c >= 0x20 && c < 0x7f && s_char_count < CHAR_QUEUE_LEN) {
+        s_char_queue[(s_char_head + s_char_count) % CHAR_QUEUE_LEN] = c;
+        s_char_count++;
+    }
+}
+
 void DG_SleepMs(uint32_t ms) {
     // Feed the watchdog during any spin-wait (e.g. TryRunTics).
-    s_api->sys->poll();
+    poll_input();
 }
 
 uint32_t DG_GetTicksMs() {
@@ -216,7 +238,7 @@ uint32_t DG_GetTicksMs() {
     static uint32_t s_last_poll_ms = 0;
     if (now - s_last_poll_ms >= 500) {
         s_last_poll_ms = now;
-        s_api->sys->poll();
+        poll_input();
     }
     return now;
 }
@@ -285,6 +307,9 @@ int DG_GetKey(int* pressed, unsigned char* key) {
     // from what Doom was last told. The key list is rebuilt in a fixed order
     // each call, so the bit positions are stable.
     static uint32_t last_held = 0;
+    static int s_seen_tic = -1;
+    bool new_tic = gametic != s_seen_tic;
+    s_seen_tic = gametic;
     unsigned char keys[32];
     int nkeys;
     uint32_t held = held_doom_keys(keys, &nkeys);
@@ -300,23 +325,29 @@ int DG_GetKey(int* pressed, unsigned char* key) {
         }
     }
 
-    // Character keys: getChar() returns the last character from kbd_poll().
-    // It does NOT consume the value, so we must track the previous character
-    // to avoid reporting the same key every time DG_GetKey is called within
-    // a single tick (which would cause an infinite loop in DOOM's input
-    // polling).  We generate a press when a new character appears and a
-    // release when it disappears (next poll cycle clears it to 0).
-    static char last_char = 0;
-    char c = s_api->input->getChar();
-    if (c && c != last_char) {
-        last_char = c;
-        *pressed = 1;
-        *key = ascii_to_doom_key(c);
-        return 1;
-    } else if (!c && last_char) {
+    // Character keys: one at a time, each down across a ticcmd build, since
+    // G_BuildTiccmd samples the weapon keys while they are down and a press
+    // and release in one read would never be seen. Doom calls this just before
+    // that build (BuildNewTic), but skips the build with 5 tics buffered, so a
+    // press waits for the first call after gametic moved: the backlog is then
+    // at most 4 and the build runs. It is let go once gametic has moved again.
+    static unsigned char s_char_key = 0;  // the typed key Doom has down
+    static int s_char_tic;
+    if (s_char_key) {
+        if (gametic == s_char_tic)
+            return 0;
         *pressed = 0;
-        *key = ascii_to_doom_key(last_char);
-        last_char = 0;
+        *key = s_char_key;
+        s_char_key = 0;
+        return 1;
+    }
+    if (new_tic && s_char_count) {
+        s_char_key = ascii_to_doom_key(s_char_queue[s_char_head]);
+        s_char_head = (s_char_head + 1) % CHAR_QUEUE_LEN;
+        s_char_count--;
+        s_char_tic = gametic;
+        *pressed = 1;
+        *key = s_char_key;
         return 1;
     }
 
@@ -388,7 +419,7 @@ void picodeck_main(const PicoCalcAPI *api,
 
     // Main game loop — doomgeneric expects the platform to drive ticks
     while (!api->sys->shouldExit()) {
-        api->sys->poll();
+        poll_input();
 
         doomgeneric_Tick();
     }
