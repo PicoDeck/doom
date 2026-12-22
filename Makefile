@@ -55,7 +55,11 @@ WASM_CFLAGS = -O2 -std=gnu99 -Wall -Wextra -Wno-unused-parameter \
               -I. -Isdk/native -Isrc/doomgeneric \
               -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 -DFEATURE_SOUND \
               -Dexit=dg_web_exit
-WASM_LDFLAGS = -sSIDE_MODULE=2 -sASYNCIFY -sEXPORTED_FUNCTIONS=_picodeck_main
+# -Bsymbolic: Doom's own globals and functions bind inside this module. Without
+# it they go through the page's symbol table, which keeps the first launch's, so
+# a second launch ran on the first one's variables.
+WASM_LDFLAGS = -sSIDE_MODULE=2 -sASYNCIFY -sEXPORTED_FUNCTIONS=_picodeck_main \
+               -Wl,-Bsymbolic
 WASM_SRCS = $(COMMON_SRCS) web_exit.c
 
 main.wasm: $(WASM_SRCS) sdk/native/os.h sdk/native/app_abi.h
